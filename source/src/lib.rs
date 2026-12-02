@@ -1524,73 +1524,37 @@ fn draw_dps_curve(dps: &DpsState, config: &Config, display: DisplayArea) -> [f32
     let time_span = (last_time - first_time).max(1.0);
     // 有伤害后才画曲线；任务开始模式在第一次命中前只显示空网格和玩家行。
     if dps.active {
+    // 每行只判断一次“本局是否造成过伤害”，填充和折线共用。
+    let mut row_damage = [false; 4];
+    for (row_index, row) in rows[..dps.count].iter().enumerate() {
+        row_damage[row_index] = row_has_damage(dps, row_color(row, row_index));
+    }
     if config.dps_curve_fill {
         for (row_index, row) in rows[..dps.count].iter().enumerate() {
-            let color_index = row_color(row, row_index);
-            if !row_has_damage(dps, color_index) {
+            if !row_damage[row_index] {
                 continue;
             }
-            let point_count = dps.history_len;
-            let mut points: [ImVec2; HISTORY_CAP] =
-                core::array::from_fn(|_| ImVec2::new(0.0, 0.0));
-            for index in 0..dps.history_len {
-                let sample = &dps.history[(start + index) % HISTORY_CAP];
-                let px = if dps.history_len == 1 {
-                    chart_left + chart_width
-                } else {
-                    chart_left
-                        + ((sample.time - first_time) / time_span).clamp(0.0, 1.0)
-                            * chart_width
-                };
-                let value = sample.damage[color_index] as f32 / max_damage as f32;
-                let py = chart_bottom - value.clamp(0.0, 1.0) * chart_height;
-                points[index] = ImVec2::new(px, py);
-            }
-            if point_count > 1 {
-                let fill = dps_color(color_index, 55);
-                let step = 1.0 * scale;
-                let right = chart_left + chart_width;
-                // 填充也从最左端开始，命中前那段高度为 0，相当于不铺底色。
-                let mut column = chart_left;
-                let mut segment = 1usize;
-                while column < right {
-                    let next = (column + step).min(right);
-                    while segment < point_count && points[segment].x < column {
-                        segment += 1;
-                    }
-                    let y = if column <= points[0].x || segment == 0 {
-                        points[0].y
-                    } else if segment >= point_count {
-                        points[point_count - 1].y
-                    } else {
-                        let previous = points[segment - 1];
-                        let point = points[segment];
-                        if point.x > previous.x {
-                            previous.y
-                                + (point.y - previous.y)
-                                    * ((column - previous.x) / (point.x - previous.x))
-                                        .clamp(0.0, 1.0)
-                        } else {
-                            point.y
-                        }
-                    };
-                    draw.add_rect_filled(
-                        ImVec2::new(column, y),
-                        ImVec2::new(next, chart_bottom),
-                        fill,
-                        0.0,
-                    );
-                    column = next;
-                }
-            }
+            let color_index = row_color(row, row_index);
+            draw_curve_fill(
+                &draw,
+                dps,
+                color_index,
+                max_damage,
+                chart_left,
+                chart_width,
+                chart_height,
+                chart_bottom,
+                first_time,
+                time_span,
+            );
         }
     }
 
     for (row_index, row) in rows[..dps.count].iter().enumerate() {
-        let color_index = row_color(row, row_index);
-        if !row_has_damage(dps, color_index) {
+        if !row_damage[row_index] {
             continue;
         }
+        let color_index = row_color(row, row_index);
         let point_count = dps.history_len;
         let mut points: [ImVec2; HISTORY_CAP] =
             core::array::from_fn(|_| ImVec2::new(0.0, 0.0));
@@ -1939,6 +1903,84 @@ fn row_has_damage(dps: &DpsState, color_index: usize) -> bool {
         }
     }
     false
+}
+
+// 曲线填充最多使用的折线锚点数。旧实现按屏幕像素逐列画矩形：chart 宽约
+// 256px 时每行每帧约 256 次 ImGui 调用，多人 4 行就是约 1000 次/帧。
+// Recomp（PC 版）的插件每次 ImGui 调用都要走 HLE thunk 和镜像同步
+// （ImGuiIO 一个对象就有 176 个字段要双向比对），这个调用量在 210fps 下
+// 会直接吃掉数毫秒帧时间，表现为“开了曲线填充、联机时 FPS 大掉”。
+// 累计伤害单调不减，锚点之间用一个梯形（一次 AddQuadFilled）覆盖的区域
+// 与逐像素填充几乎一致，每行调用数降到 24 次以内。
+const FILL_SEGMENTS: usize = 24;
+
+fn draw_curve_fill(
+    draw: &imgui::DrawList,
+    dps: &DpsState,
+    color_index: usize,
+    max_damage: u32,
+    chart_left: f32,
+    chart_width: f32,
+    chart_height: f32,
+    chart_bottom: f32,
+    first_time: f32,
+    time_span: f32,
+) {
+    let len = dps.history_len;
+    if len < 2 {
+        return;
+    }
+    let start = history_start(dps);
+    let stride = (len + FILL_SEGMENTS - 1) / FILL_SEGMENTS;
+    let fill = dps_color(color_index, 55);
+    let point_at = |index: usize| -> ImVec2 {
+        let sample = &dps.history[(start + index) % HISTORY_CAP];
+        let px = chart_left
+            + ((sample.time - first_time) / time_span).clamp(0.0, 1.0) * chart_width;
+        let value = sample.damage[color_index] as f32 / max_damage as f32;
+        let py = chart_bottom - value.clamp(0.0, 1.0) * chart_height;
+        ImVec2::new(px, py)
+    };
+    // 填充也从最左端开始：命中前那段顶边贴底、面积为 0，不提交。
+    let mut previous = point_at(0);
+    let mut index = stride.min(len - 1);
+    loop {
+        let mut point = point_at(index);
+        // 采样理论上单调不减；万一有回落，填充按最高点画，梯形仍然有效。
+        point.y = point.y.min(previous.y);
+        add_curve_fill_quad(draw, previous, point, chart_bottom, fill);
+        previous = point;
+        if index + 1 >= len {
+            break;
+        }
+        index = (index + stride).min(len - 1);
+    }
+}
+
+// 曲线下一段填充：上边两点 + 底部两点组成梯形，一次提交。
+fn add_curve_fill_quad(
+    draw: &imgui::DrawList,
+    top_left: ImVec2,
+    top_right: ImVec2,
+    bottom: f32,
+    color: u32,
+) {
+    if top_right.x <= top_left.x {
+        return;
+    }
+    if top_left.y >= bottom - 0.01 && top_right.y >= bottom - 0.01 {
+        return;
+    }
+    unsafe {
+        forge::sys::imgui::ImDrawList_AddQuadFilled(
+            draw.raw(),
+            top_left,
+            top_right,
+            ImVec2::new(top_right.x, bottom),
+            ImVec2::new(top_left.x, bottom),
+            color,
+        );
+    }
 }
 
 fn draw_dps() {
