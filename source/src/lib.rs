@@ -317,6 +317,11 @@ struct DpsState {
     // 计时基准刻度（首次命中模式下是命中瞬间的剩余刻度）。
     clock_base: f32,
     clock_last: f32,
+    // 连续观测到「任务里有 2 名以上猎人」的帧数，用于把计时源锁到帧时间。
+    multiplayer_frames: u32,
+    // 诊断用：本局更新回调次数与原始 dt 之和（dt 是 1/60 秒单位）。
+    update_calls: u32,
+    dt_raw_sum: f32,
     // 仅用于诊断日志：插件自己的帧累加用时，和游戏时钟对照。
     frame_elapsed: f32,
     // 任务已结束：用时、伤害、命中、曲线和 DPS 全部停在结束那一帧。
@@ -346,6 +351,9 @@ impl DpsState {
             clock_limit: 0.0,
             clock_base: 0.0,
             clock_last: 0.0,
+            multiplayer_frames: 0,
+            update_calls: 0,
+            dt_raw_sum: 0.0,
             frame_elapsed: 0.0,
             finished: false,
             result_frames: 0,
@@ -370,6 +378,9 @@ impl DpsState {
         self.clock_limit = 0.0;
         self.clock_base = 0.0;
         self.clock_last = 0.0;
+        self.multiplayer_frames = 0;
+        self.update_calls = 0;
+        self.dt_raw_sum = 0.0;
         self.frame_elapsed = 0.0;
         self.finished = false;
         self.history = [HistorySample::EMPTY; HISTORY_CAP];
@@ -393,6 +404,7 @@ impl DpsState {
         subphase: u8,
         remaining: Option<f32>,
         from_quest_start: bool,
+        players: u32,
     ) {
         if quest >= 0x10000 && quest != self.quest {
             self.quest = quest;
@@ -411,7 +423,7 @@ impl DpsState {
             self.clock_last = remaining;
             // 剩余时间只会减少；持续取最大值可还原任务总时限。
             self.clock_limit = self.clock_limit.max(remaining);
-            if self.clock_from_start {
+            if self.clock_from_start && players < 2 {
                 self.clock_timed = true;
             }
         }
@@ -424,14 +436,18 @@ impl DpsState {
                 if !self.timer_running && (self.clock_available || subphase == 0) {
                     self.timer_running = true;
                     self.clock_from_start = true;
-                    self.clock_timed = self.clock_available;
+                    // 联机没有暂停，换区时队友仍可能输出，跟随游戏任务时钟会漏计，
+                    // 因此多人从计时启动起就改用帧时间。
+                    self.clock_timed = self.clock_available && players < 2;
                     info!(
-                        "mhgu-dps-meter: quest timer started; source = {} (remaining {:.1}s, limit {:.1}s, subphase {})",
+                        "mhgu-dps-meter: quest timer started; source = {} (mode = {}, players {}, remaining {:.1}s, limit {:.1}s, subphase {})",
                         if self.clock_timed {
                             "game quest timer"
                         } else {
                             "plugin frame time"
                         },
+                        if players >= 2 { "multiplayer" } else { "single" },
+                        players,
                         self.clock_last / QUEST_TICKS_PER_SECOND,
                         quest_limit_ticks(self.clock_limit) / QUEST_TICKS_PER_SECOND,
                         subphase
@@ -444,24 +460,51 @@ impl DpsState {
         {
             self.finished = true;
             info!(
-                "mhgu-dps-meter: quest ended at phase {} subphase {}; panel frozen at {:.2}s (remaining {:.1}s, limit {:.1}s, frame clock {:.2}s)",
+                "mhgu-dps-meter: quest ended at phase {} subphase {}; panel frozen at {:.2}s (remaining {:.1}s, limit {:.1}s, frame clock {:.2}s, updates {}, raw dt sum {:.1}, rows {}, total {})",
                 phase,
                 subphase,
                 self.elapsed,
                 self.clock_last / QUEST_TICKS_PER_SECOND,
                 quest_limit_ticks(self.clock_limit) / QUEST_TICKS_PER_SECOND,
-                self.frame_elapsed
+                self.frame_elapsed,
+                self.update_calls,
+                self.dt_raw_sum,
+                self.count,
+                self.total
             );
         }
     }
 
+
+    // 队友的玩家对象可能比计时启动晚出现（进任务后才陆续生成），所以联机不能
+    // 只在启动那一刻判断：连续 30 帧看到 2 名以上猎人就把计时源锁到帧时间。
+    fn observe_multiplayer(&mut self, multiplayer: bool) {
+        if !multiplayer {
+            self.multiplayer_frames = 0;
+            return;
+        }
+        if !self.timer_running || self.finished || !self.clock_timed {
+            return;
+        }
+        self.multiplayer_frames = self.multiplayer_frames.saturating_add(1);
+        if self.multiplayer_frames < 30 {
+            return;
+        }
+        self.clock_timed = false;
+        self.clock_from_start = false;
+        warn!(
+            "mhgu-dps-meter: multiplayer hunters confirmed; switching to plugin frame time at {:.2}s",
+            self.elapsed
+        );
+    }
 
     // Save/result screens have no local player object. Require a short
     // debounce so area loading cannot clear an active run.
     fn on_result_screen(&mut self, result: bool) {
         if result {
             self.result_frames = self.result_frames.saturating_add(1);
-            if self.result_frames >= 60 {
+            // 只在跨过阈值那一帧清空一次，否则结算画面每帧都会重来一遍。
+            if self.result_frames == 60 {
                 self.reset();
                 self.in_quest = false;
             }
@@ -492,6 +535,25 @@ impl DpsState {
                 self.clock_timed = true;
                 self.clock_available = true;
                 self.clock_base = remaining;
+            }
+        }
+        if !self.active && self.clock_timed {
+            // 模组把任务时间钉死时倒计时自始至终没有减少，跟在游戏时钟后面只会一直
+            // 停在 0；第一次命中就改按帧时间，此后不再复查。
+            let remaining = f32::from_bits(QUEST_REMAINING_NOW.load(Ordering::Relaxed));
+            if !(remaining.is_finite() && remaining > 0.0) || remaining >= self.clock_limit {
+                self.clock_timed = false;
+                self.clock_from_start = false;
+                warn!(
+                    "mhgu-dps-meter: game quest clock frozen (remaining {:.1}, limit {:.1}, mode = {}); switching to plugin frame time",
+                    remaining / QUEST_TICKS_PER_SECOND,
+                    quest_limit_ticks(self.clock_limit) / QUEST_TICKS_PER_SECOND,
+                    if MULTIPLAYER.load(Ordering::Relaxed) {
+                        "multiplayer"
+                    } else {
+                        "single"
+                    }
+                );
             }
         }
         let index = if player_slot < 4 {
@@ -626,6 +688,13 @@ impl DpsState {
     }
 
     fn tick(&mut self, dt: f32, remaining: Option<f32>) {
+        // Forge 把 main+0x68 当 dt 传给 forge_onUpdate，它是引擎的 1/60 秒单位
+        // （与 quest+0x1C 同一个时间基准），不是秒；直接当秒用会把时长放大 60 倍。
+        self.update_calls = self.update_calls.saturating_add(1);
+        self.dt_raw_sum += if dt.is_finite() && dt > 0.0 { dt } else { 0.0 };
+        if dt > 0.0 && DT_SAMPLES.fetch_add(1, Ordering::Relaxed) < 3 {
+            info!("mhgu-dps-meter: update dt = {:.4} (1/60 s units)", dt);
+        }
         if !self.in_quest || self.finished {
             return;
         }
@@ -638,7 +707,7 @@ impl DpsState {
             self.timer_running = true;
         }
         let valid_dt = if dt.is_finite() && dt > 0.0 {
-            dt
+            dt / QUEST_TICKS_PER_SECOND
         } else {
             1.0 / 60.0
         };
@@ -812,8 +881,12 @@ const DPS_FONT_SIZE: f32 = 19.0;
 const PALICO_ICON: usize = 15;
 const PALICO_ICON_LIFT: f32 = 2.0;
 static FRAME: AtomicU32 = AtomicU32::new(0);
+// 只在前几次更新打印 dt，用来核对单位；不随本局状态重置。
+static DT_SAMPLES: AtomicU32 = AtomicU32::new(0);
 // 任务剩余秒数（f32 位模式）；u32::MAX 的位模式是 NaN，表示本帧读不到。
 static QUEST_REMAINING_NOW: AtomicU32 = AtomicU32::new(u32::MAX);
+// 本帧玩家表里的有效玩家数 >= 2 即多人联机；伤害钩子读它决定用哪种计时源。
+static MULTIPLAYER: AtomicBool = AtomicBool::new(false);
 static HOOK_ATTEMPTED: AtomicBool = AtomicBool::new(false);
 static SETTINGS_OPEN: AtomicBool = AtomicBool::new(false);
 
@@ -904,7 +977,8 @@ pub extern "C" fn forge_onUpdate(dt: f32) {
     // 在游戏更新结束后投影；NVN 绘制回调只读插件快照，不访问游戏对象。
     let base = GAME_BASE.load(Ordering::Relaxed);
     FRAME.fetch_add(1, Ordering::Relaxed);
-    let dt = if dt.is_finite() && dt > 0.0 { dt } else { 1.0 / 60.0 };
+    // Forge 传的是 main+0x68，单位是 1/60 秒，不是秒；原样交给 DpsState::tick 换算。
+    let dt = if dt.is_finite() && dt > 0.0 { dt } else { 1.0 };
     // Purple-lib 设置页的改动在游戏更新里应用；它的 get/set 回调只读写原子变量。
     if purple_lib::take_reset_settings() {
         let _ = purple_lib::take_dirty();
@@ -967,10 +1041,22 @@ pub extern "C" fn forge_onUpdate(dt: f32) {
     if INSTALLED.load(Ordering::Acquire) && player >= 0x10000 {
         let (quest, phase, subphase, remaining) = unsafe { quest_state(base) };
         QUEST_REMAINING_NOW.store(remaining.map_or(u32::MAX, f32::to_bits), Ordering::Relaxed);
+        let slots = unsafe { player_slots(base) };
+        let players = slots.iter().filter(|&&slot| slot >= 0x10000).count() as u32;
+        if players != 0 {
+            let was_multiplayer = MULTIPLAYER.swap(players >= 2, Ordering::Relaxed);
+            if was_multiplayer != (players >= 2) {
+                info!(
+                    "mhgu-dps-meter: player table now has {} hunter(s) (slots {:08X} {:08X} {:08X} {:08X})",
+                    players, slots[0], slots[1], slots[2], slots[3]
+                );
+            }
+        }
+        DPS.with(|dps| dps.observe_multiplayer(players >= 2));
         if ENABLED.load(Ordering::Relaxed) {
             let from_quest_start = TIMER_FROM_QUEST_START.load(Ordering::Relaxed);
             DPS.with(|dps| {
-                dps.observe_quest(quest, phase, subphase, remaining, from_quest_start)
+                dps.observe_quest(quest, phase, subphase, remaining, from_quest_start, players)
             });
             if from_quest_start {
                 // 任务开始模式：面板一出现就要有玩家行，先按任务里的玩家播种。
@@ -995,6 +1081,15 @@ pub extern "C" fn forge_onUpdate(dt: f32) {
         }
     }
     DPS.with(|dps| dps.on_result_screen(player < 0x10000));
+    // 计时在游戏更新里累加：绘制回调在换区加载期间不一定被调用，只放在那里会让
+    // 帧计时跟着停表。这里用本帧的游戏 dt，且不依赖本地玩家指针是否有效。
+    let remaining_now = f32::from_bits(QUEST_REMAINING_NOW.load(Ordering::Relaxed));
+    let remaining_now = if remaining_now.is_finite() {
+        Some(remaining_now)
+    } else {
+        None
+    };
+    DPS.with(|dps| dps.tick(dt, remaining_now));
     // Quest/room transitions flush even when the last damage number has already expired.
     if player >= 0x10000
         && snapshot.epoch.player != 0
@@ -1032,15 +1127,6 @@ fn draw_damage() {
     } else {
         1.0 / 60.0
     };
-    DPS.with(|dps| {
-        let remaining = f32::from_bits(QUEST_REMAINING_NOW.load(Ordering::Relaxed));
-        let remaining = if remaining.is_finite() {
-            Some(remaining)
-        } else {
-            None
-        };
-        dps.tick(seconds, remaining)
-    });
     let snapshot = STATE.with(|state| state.advance(seconds));
     if !SHOW_LOCAL_NUMBERS {
         draw_dps();
@@ -1985,12 +2071,12 @@ fn add_curve_fill_quad(
 
 fn draw_dps() {
     let dps = DPS.with(|state| *state);
-    // 任务开始计时模式：一进任务就显示面板，先只有计时，伤害行随命中出现。
-    let quest_start_panel = TIMER_FROM_QUEST_START.load(Ordering::Relaxed)
+    // 任务开始计时模式下，进任务就显示面板（先只有计时），任务结束后冻结期间继续显示，
+    // 直到 on_result_screen 把本局清空；没造成过伤害的局在冻结阶段也要能看到结束用时。
+    let quest_panel = TIMER_FROM_QUEST_START.load(Ordering::Relaxed)
         && dps.quest_started
-        && dps.in_quest
-        && !dps.finished;
-    if !dps.visible || (!dps.active && !quest_start_panel) {
+        && dps.in_quest;
+    if !dps.visible || (!dps.active && !quest_panel) {
         if preview_requested() {
             draw_preview();
         }
@@ -2268,6 +2354,19 @@ fn thread_key() -> u32 {
 unsafe fn local_player(base: u32) -> u32 {
     let get: unsafe extern "C" fn(u32) -> u32 = unsafe { mem::transmute(base + 0x00276278) };
     unsafe { get(read_u32(base + 0x01885B58)) }
+}
+
+/// 玩家管理器里的 4 个候选玩家对象指针；管理器指针无效时全为 0。
+unsafe fn player_slots(base: u32) -> [u32; 4] {
+    let manager = unsafe { read_u32(base + PLAYER_MANAGER_OFFSET) };
+    if manager < 0x10000 {
+        return [0; 4];
+    }
+    let mut slots = [0; 4];
+    for (index, slot) in slots.iter_mut().enumerate() {
+        *slot = unsafe { read_u32(manager + 0x1C + index as u32 * 4) };
+    }
+    slots
 }
 
 // 当前任务对象指针、相位、子相位和剩余刻度；不在任务中或指针无效时指针为 0。

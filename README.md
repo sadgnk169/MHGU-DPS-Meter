@@ -52,6 +52,11 @@ DPS 统计可能让部分玩家感到压力或不适。联机时请尊重队友�
   面板一进任务就显示，用时与游戏右上角任务倒计时一致（含接任务后的赶路时间）；
   在设置页取消 `Start timer at quest start`（或 Purple-lib 第 3 页把“计时起点”设为“首次命中”）
   则改为第一次命中后计时，DPS 按命中后的时间计算，且**游戏暂停时计时一起暂停、恢复后继续**；
+- **多人联机计时**（1.4.3 起）：两人及以上时，计时启动后改用插件自己的时间累计，
+  **换区不再停表**；单人仍按上面的规则跟随游戏任务倒计时（换区、暂停都会停表）。
+  任务结束后照常冻结，结算画面出现后才清零；
+- **计时兜底**（1.4.3 起）：第一次命中时若游戏任务计时没有走动，本局自动改用插件时间计时，
+  从这次命中开始；此后同样不受游戏任务倒计时影响；
 - **联机时的行颜色与曲线**：每名玩家的武器图标和曲线颜色按各自的 HUD 颜色显示；
   任务开始模式下玩家行一进任务就以 0 伤害列出，**整局没有造成过伤害的玩家不画曲线**；
   后出手的玩家曲线从图表最左端连续画出（命中前是贴底的 0 伤害段），不会在前面留空缺；
@@ -199,6 +204,8 @@ This release has a single NRO, `mhgu_dps_meter.nro`, tested with:
 - Area changes keep DPS totals;  Data clears about 60 frames (roughly 1–2 seconds depending on frame rate) after the save/result screen appears.
 - **Quest-end freeze**: when the quest ends (clear, fail, or time up), the timer, damage, hits, DPS and chart all stop at the end moment and stay visible until the result screen clears them.
 - **Timer start option**: timing starts at quest start by default (`dps_timer_from_quest_start = true`); the panel appears as soon as you enter the quest and matches the in-game quest countdown (including travel time). Turn off `Start timer at quest start` (or set Purple-lib's "Timer start" row to "First hit") to time from the first hit instead; DPS is then computed from the first-hit time and the timer also pauses while the game is paused.
+- **Multiplayer timing** (since 1.4.3): with two or more players the timer switches to the plugin's own clock once it starts, so **an area change no longer pauses the timer**. Single player keeps following the in-game quest countdown as described above (pauses on area changes and while the game is paused). The quest-end freeze is unchanged.
+- **Timer fallback** (since 1.4.3): if the in-game quest timer has not moved by the time of your first hit, that run switches to the plugin's own clock and starts counting from that hit, and is from then on independent of the in-game countdown.
 - **Row colors and chart in multiplayer**: each player's weapon icon and chart line use that player's own HUD color. In quest-start mode every player row is listed at 0 damage as soon as the quest begins, players who never dealt damage draw no chart line, and a player who starts attacking later gets a continuous line from the left edge of the chart (flat at 0 damage before their first hit) instead of a gap.
 - Since 1.4.2 the chart fill (`dps_curve_fill`) is drawn from a few chart anchors in a single pass, so it costs almost no extra frame time even with a full four-player party.
 - Single-player quests are supported; the team summary appears with two or more players.
