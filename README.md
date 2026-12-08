@@ -30,6 +30,11 @@ DPS 统计可能让部分玩家感到压力或不适。联机时请尊重队友�
 - [MHGU Attack Damage Display](https://github.com/Lawrence-al/mhgu-attack-damage-display)
 - 单独使用
 
+1.4.4 起，**其它 Forge 模组先在同一入口挂了钩也能共存**：本插件只在入口已经被改写成
+Forge 挂钩或跳转时接在其后继续挂钩（日志会打 `already hooked …; chaining`），
+不再因为"入口已被改过"就整体放弃安装。例如双刀的 Heavenly Blade Dance 与本插件
+同时启用即可正常工作；只有入口字节既不是挂钩也不是跳转（通常意味着游戏版本不对）才会拒绝装钩子。
+
 ### 安装
 
 1. 安装 Forge 1.5.1 前置；
@@ -61,6 +66,8 @@ DPS 统计可能让部分玩家感到压力或不适。联机时请尊重队友�
   任务开始模式下玩家行一进任务就以 0 伤害列出，**整局没有造成过伤害的玩家不画曲线**；
   后出手的玩家曲线从图表最左端连续画出（命中前是贴底的 0 伤害段），不会在前面留空缺；
 - 曲线填充（`dps_curve_fill`）1.4.2 起按少量折线锚点一次性绘制，联机满编四人也几乎不额外占用帧时间；
+  1.4.4 起折线与填充共用同一批锚点（每行最多 24 段），填充上边界与曲线严格贴合，
+  不会再出现填充超出曲线或填充缺一块；
 - 单人任务也会显示；两名及以上玩家时显示底部全队统计；
 - 关闭统计：在 Forge 菜单取消 `Enable DPS meter`，或把 INI 的 `enabled` 改为 `false`；
 - 重置本轮数据：使用 Forge 菜单中的 `Reset DPS`。
@@ -186,6 +193,12 @@ This release has a single NRO, `mhgu_dps_meter.nro`, tested with:
 - [MHGU Attack Damage Display](https://github.com/Lawrence-al/mhgu-attack-damage-display)
 - Standalone use
 
+Since 1.4.4 other Forge mods can hook the same entry point first and still coexist: when the
+entry has already been rewritten into a Forge hook or a branch, this plugin chains on top of it
+(logged as `already hooked …; chaining`) instead of refusing to install any hooks. For example,
+the Dual Blades *Heavenly Blade Dance* mod works alongside this one. Hooks are only refused when
+the bytes are neither a hook nor a branch, which normally means the game version does not match.
+
 ### Installation
 
 1. Install the Forge 1.5.1 prerequisite.
@@ -207,7 +220,7 @@ This release has a single NRO, `mhgu_dps_meter.nro`, tested with:
 - **Multiplayer timing** (since 1.4.3): with two or more players the timer switches to the plugin's own clock once it starts, so **an area change no longer pauses the timer**. Single player keeps following the in-game quest countdown as described above (pauses on area changes and while the game is paused). The quest-end freeze is unchanged.
 - **Timer fallback** (since 1.4.3): if the in-game quest timer has not moved by the time of your first hit, that run switches to the plugin's own clock and starts counting from that hit, and is from then on independent of the in-game countdown.
 - **Row colors and chart in multiplayer**: each player's weapon icon and chart line use that player's own HUD color. In quest-start mode every player row is listed at 0 damage as soon as the quest begins, players who never dealt damage draw no chart line, and a player who starts attacking later gets a continuous line from the left edge of the chart (flat at 0 damage before their first hit) instead of a gap.
-- Since 1.4.2 the chart fill (`dps_curve_fill`) is drawn from a few chart anchors in a single pass, so it costs almost no extra frame time even with a full four-player party.
+- Since 1.4.2 the chart fill (`dps_curve_fill`) is drawn from a few chart anchors in a single pass, so it costs almost no extra frame time even with a full four-player party. Since 1.4.4 the line and the fill share the same anchors (at most 24 segments per row), so the fill's top edge follows the line exactly and can no longer overshoot it or leave a gap.
 - Single-player quests are supported; the team summary appears with two or more players.
 - To disable the overlay, turn off `Enable DPS meter` or set `enabled = false` in the INI.
 - To reset the current run, use `Reset DPS` in the Forge menu.

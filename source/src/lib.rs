@@ -1621,8 +1621,7 @@ fn draw_dps_curve(dps: &DpsState, config: &Config, display: DisplayArea) -> [f32
                 continue;
             }
             let color_index = row_color(row, row_index);
-            draw_curve_fill(
-                &draw,
+            let (anchors, count) = curve_anchors(
                 dps,
                 color_index,
                 max_damage,
@@ -1633,6 +1632,7 @@ fn draw_dps_curve(dps: &DpsState, config: &Config, display: DisplayArea) -> [f32
                 first_time,
                 time_span,
             );
+            draw_curve_fill(&draw, &anchors[..count], chart_bottom, dps_color(color_index, 55));
         }
     }
 
@@ -1641,32 +1641,22 @@ fn draw_dps_curve(dps: &DpsState, config: &Config, display: DisplayArea) -> [f32
             continue;
         }
         let color_index = row_color(row, row_index);
-        let point_count = dps.history_len;
-        let mut points: [ImVec2; HISTORY_CAP] =
-            core::array::from_fn(|_| ImVec2::new(0.0, 0.0));
-        for index in 0..dps.history_len {
-            let sample = &dps.history[(start + index) % HISTORY_CAP];
-            let px = if dps.history_len == 1 {
-                chart_left + chart_width
-            } else {
-                chart_left
-                    + ((sample.time - first_time) / time_span).clamp(0.0, 1.0)
-                        * chart_width
-            };
-            let value = sample.damage[color_index] as f32 / max_damage as f32;
-            let py = chart_bottom - value.clamp(0.0, 1.0) * chart_height;
-            points[index] = ImVec2::new(px, py);
-        }
+        let (anchors, count) = curve_anchors(
+            dps,
+            color_index,
+            max_damage,
+            chart_left,
+            chart_width,
+            chart_height,
+            chart_bottom,
+            first_time,
+            time_span,
+        );
         let color = dps_color(color_index, 230);
-        if point_count > 1 {
-            draw.add_polyline(
-                &points[..point_count],
-                color,
-                2.0 * scale,
-                ImDrawFlags::None,
-            );
-        } else if point_count == 1 {
-            draw.add_circle_filled(points[0], 2.0 * scale, color, 12);
+        if count > 1 {
+            draw.add_polyline(&anchors[..count], color, 2.0 * scale, ImDrawFlags::None);
+        } else if count == 1 {
+            draw.add_circle_filled(anchors[0], 2.0 * scale, color, 12);
         }
     }
     }
@@ -1991,17 +1981,17 @@ fn row_has_damage(dps: &DpsState, color_index: usize) -> bool {
     false
 }
 
-// 曲线填充最多使用的折线锚点数。旧实现按屏幕像素逐列画矩形：chart 宽约
-// 256px 时每行每帧约 256 次 ImGui 调用，多人 4 行就是约 1000 次/帧。
-// Recomp（PC 版）的插件每次 ImGui 调用都要走 HLE thunk 和镜像同步
-// （ImGuiIO 一个对象就有 176 个字段要双向比对），这个调用量在 210fps 下
-// 会直接吃掉数毫秒帧时间，表现为“开了曲线填充、联机时 FPS 大掉”。
-// 累计伤害单调不减，锚点之间用一个梯形（一次 AddQuadFilled）覆盖的区域
-// 与逐像素填充几乎一致，每行调用数降到 24 次以内。
-const FILL_SEGMENTS: usize = 24;
+// 折线与填充共用的锚点数。两处都从 curve_anchors() 取同一批顶点，填充顶边就是
+// 折线上的那一段直线，不会再出现"填充超出曲线/填充缺一块"。
+// 旧实现填充按屏幕像素逐列画矩形：chart 宽约 256px 时每行每帧约 256 次 ImGui 调用，
+// 四人满编约 1000 次/帧；Recomp（PC 版）插件每次调用都要走 HLE thunk 与镜像同步，
+// 表现为"开了曲线填充、联机时 FPS 大掉"。现在每行最多 24 段折线：
+// 折线 1 次 AddPolyline + 填充 23 次 AddQuadFilled。
+const CURVE_ANCHORS: usize = 24;
+const ANCHOR_MAX: usize = CURVE_ANCHORS + 1;
 
-fn draw_curve_fill(
-    draw: &imgui::DrawList,
+// 本行的锚点集合（首尾必含）。纯函数：折线与填充各自调用一次，得到完全相同的顶点。
+fn curve_anchors(
     dps: &DpsState,
     color_index: usize,
     max_damage: u32,
@@ -2011,39 +2001,46 @@ fn draw_curve_fill(
     chart_bottom: f32,
     first_time: f32,
     time_span: f32,
-) {
+) -> ([ImVec2; ANCHOR_MAX], usize) {
+    let mut anchors = [ImVec2::new(0.0, 0.0); ANCHOR_MAX];
     let len = dps.history_len;
-    if len < 2 {
-        return;
+    if len == 0 {
+        return (anchors, 0);
     }
     let start = history_start(dps);
-    let stride = (len + FILL_SEGMENTS - 1) / FILL_SEGMENTS;
-    let fill = dps_color(color_index, 55);
     let point_at = |index: usize| -> ImVec2 {
         let sample = &dps.history[(start + index) % HISTORY_CAP];
-        let px = chart_left
-            + ((sample.time - first_time) / time_span).clamp(0.0, 1.0) * chart_width;
+        let px = if len == 1 {
+            chart_left + chart_width
+        } else {
+            chart_left
+                + ((sample.time - first_time) / time_span).clamp(0.0, 1.0) * chart_width
+        };
         let value = sample.damage[color_index] as f32 / max_damage as f32;
-        let py = chart_bottom - value.clamp(0.0, 1.0) * chart_height;
-        ImVec2::new(px, py)
+        ImVec2::new(px, chart_bottom - value.clamp(0.0, 1.0) * chart_height)
     };
-    // 填充也从最左端开始：命中前那段顶边贴底、面积为 0，不提交。
-    let mut previous = point_at(0);
-    let mut index = stride.min(len - 1);
+    let stride = (len + CURVE_ANCHORS - 1) / CURVE_ANCHORS;
+    let mut count = 0usize;
+    let mut index = 0usize;
     loop {
-        let mut point = point_at(index);
-        // 采样理论上单调不减；万一有回落，填充按最高点画，梯形仍然有效。
-        point.y = point.y.min(previous.y);
-        add_curve_fill_quad(draw, previous, point, chart_bottom, fill);
-        previous = point;
-        if index + 1 >= len {
+        anchors[count] = point_at(index);
+        count += 1;
+        if index + 1 >= len || count == ANCHOR_MAX {
             break;
         }
         index = (index + stride).min(len - 1);
     }
+    (anchors, count)
 }
 
-// 曲线下一段填充：上边两点 + 底部两点组成梯形，一次提交。
+// 相邻锚点之间一个梯形：上边两点就是折线的端点，填充顶边与折线重合。
+fn draw_curve_fill(draw: &imgui::DrawList, anchors: &[ImVec2], chart_bottom: f32, fill: u32) {
+    for pair in anchors.windows(2) {
+        add_curve_fill_quad(draw, pair[0], pair[1], chart_bottom, fill);
+    }
+}
+
+// 填充的一段：上边两点 + 底部两点组成梯形，一次 AddQuadFilled 提交。
 fn add_curve_fill_quad(
     draw: &imgui::DrawList,
     top_left: ImVec2,
@@ -2068,6 +2065,7 @@ fn add_curve_fill_quad(
         );
     }
 }
+
 
 fn draw_dps() {
     let dps = DPS.with(|state| *state);
@@ -2503,23 +2501,32 @@ fn compatible(base: u32) -> bool {
         (0x0086A250, 0xE24DD008),
     ] {
         let actual = unsafe { read_u32(base + offset) };
-        if actual != expected {
-            // Damage Numbers patches these entry points before this plugin
-            // installs. Hook on top of them.
-            if matches!(
-                offset,
-                0x00170968 | 0x0017096C | 0x0009D6F8 | 0x0009D6FC | 0x00276278 | 0x0027627C
-            ) {
-                warn!(
-                    "mhgu-dps-meter: main+0x{offset:08X} already patched (0x{actual:08X}); chaining"
-                );
-                continue;
-            }
-            error!(
-                "mhgu-dps-meter: main+0x{offset:08X}=0x{actual:08X}, expected 0x{expected:08X}; hooks skipped"
-            );
-            return false;
+        if actual == expected {
+            continue;
         }
+        // forge_hook_create 会在入口写 "ldr pc, [pc, #-4]"（0xE51FF004）加一个地址字，
+        // 也就是把入口前两条指令一起换掉；别的插件（Damage Numbers、Heavenly Blade Dance
+        // 等）在这些入口上也会留下同样的挂钩或一条 B 指令。所以成对判定：当前字本身是挂钩/
+        // 跳转，或者它前一个字已被改写（说明它属于同一个挂点的第二个字），都算"已被挂钩"。
+        // forge 支持在已挂钩的入口上继续链接，这类情况只警告、继续装；只有既不是挂钩也不是
+        // 跳转（通常是游戏版本不对）才整体放弃。
+        let previous = if offset >= 4 {
+            unsafe { read_u32(base + offset - 4) }
+        } else {
+            0
+        };
+        let already_hooked = actual == 0xE51F_F004
+            || actual >> 24 == 0xEA
+            || previous == 0xE51F_F004
+            || previous >> 24 == 0xEA;
+        if already_hooked {
+            warn!("mhgu-dps-meter: main+0x{offset:08X} already hooked (0x{actual:08X}); chaining");
+            continue;
+        }
+        error!(
+            "mhgu-dps-meter: main+0x{offset:08X}=0x{actual:08X}, expected 0x{expected:08X}; hooks skipped"
+        );
+        return false;
     }
     true
 }
